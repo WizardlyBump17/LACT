@@ -612,30 +612,41 @@ impl IntelGpuController {
             let pwm = (*speed * 255.0) as u8;
             let temp = *temperature * 1000;
 
-            for fan_index in 1..=fans {
-                self.write_hwmon_file(
-                    &[&format!("pwm{fan_index}_auto_point{point}_temp")],
-                    &temp.to_string(),
-                )
-                .context("Could not set the temperature for a point in the curve")?;
-                self.write_hwmon_file(
-                    &[&format!("pwm{fan_index}_auto_point{point}_pwm")],
-                    &pwm.to_string(),
-                )
-                .context("Could not set the RPM for a point in the curve")?;
-            }
+            self.set_hwmon_fan_curve_point(point as u8, pwm, temp)?;
         }
 
-        let points_amount: usize = self.get_hwmon_controllable_points_amount() as usize;
+        let auto_complete_start: u8;
 
-        for (point, _) in std::iter::zip(curve.0.len() + 1..=points_amount, 1..) {
-            for fan_index in 1..=fans {
-                self.write_hwmon_file(&[&format!("pwm{fan_index}_auto_point{point}_temp")], "0")
-                    .context("Could not set the temperature for a point in the curve")?;
 
-                self.write_hwmon_file(&[&format!("pwm{fan_index}_auto_point{point}_pwm")], "0")
-                    .context("Could not set the RPM for a point in the curve")?;
-            }
+        // the xe driver expects at least 2 points
+        if curve.0.len() == 1 {
+            auto_complete_start = 3;
+            let first: (&i32, &f32) = curve.0.first_key_value().unwrap();
+            self.set_hwmon_fan_curve_point(2, (*first.1 * 255.0) as u8, *first.0 * 1000 + 1000)?;
+        } else {
+            auto_complete_start = (curve.0.len() + 1) as u8;
+        }
+
+        // setting the speed and pwm to 0 disables the point
+        self.set_hwmon_fan_curve_point(auto_complete_start, 0, 0)?;
+
+        Ok(())
+    }
+
+    fn set_hwmon_fan_curve_point(&self, point: u8, speed: u8, temp: i32) -> Result<(), Error> {
+        let fans: u8 = self.get_hwmon_fans_amount();
+
+        for fan_index in 1..=fans {
+            self.write_hwmon_file(
+                &[&format!("pwm{fan_index}_auto_point{point}_temp")],
+                &temp.to_string(),
+            )
+            .context("Could not set the temperature for a point in the curve")?;
+            self.write_hwmon_file(
+                &[&format!("pwm{fan_index}_auto_point{point}_pwm")],
+                &speed.to_string(),
+            )
+            .context("Could not set the RPM for a point in the curve")?;
         }
 
         Ok(())
