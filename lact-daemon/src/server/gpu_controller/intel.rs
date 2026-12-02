@@ -14,7 +14,6 @@ use amdgpu_sysfs::{gpu_handle::power_profile_mode::PowerProfileModesTable, hw_mo
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use futures::future::LocalBoxFuture;
 use indexmap::IndexMap;
-use lact_schema::FanControlMode::Static;
 use lact_schema::{
     ClocksInfo, ClocksTable, ClockspeedStats, DeviceApiInfo, DeviceFlag, DeviceInfo, DeviceStats,
     DeviceType, DrmInfo, FanControlMode, FanStats, IntelClocksTable, LinkInfo, PowerState,
@@ -498,12 +497,12 @@ impl IntelGpuController {
     }
 
     // if we need the exact fan curve in the future
-    /* fn get_hwmon_fan_curve(&self) -> Option<FanCurveMap> {
+    /* fn get_hwmon_fan_curve_exact(&self) -> Option<FanCurveMap> {
         let points: Vec<(i32, f32)> = self.get_hwmon_fan_curve_points()?;
         Some(points.into_iter().collect())
     } */
 
-    fn get_hwmon_fan_curve_points(&self) -> Option<Vec<(i32, f32)>> {
+    fn get_hwmon_fan_curve(&self) -> Option<FanCurveMap> {
         let amount: u8 = self.get_hwmon_controllable_points_amount();
 
         if amount == 0 {
@@ -511,6 +510,7 @@ impl IntelGpuController {
         }
 
         let mut points: Vec<(i32, f32)> = Vec::new();
+        let mut last_pwm: f32 = 0.0;
 
         for point in 1..=amount {
             let pwm_file: String = format!("pwm1_auto_point{point}_pwm");
@@ -530,21 +530,14 @@ impl IntelGpuController {
                 .context("Could not read the curve")
                 .unwrap();
 
+            if pwm == 0.0 && last_pwm != 0.0 {
+                continue;
+            }
+
             points.push((temp / 1000, pwm / 255.0));
+
+            last_pwm = pwm;
         }
-
-        Some(points)
-    }
-
-    fn get_truncated_hwmon_fan_curve(&self, config: Option<&GpuConfig>) -> Option<FanCurveMap> {
-        let mut points: Vec<(i32, f32)> = self.get_hwmon_fan_curve_points()?;
-
-        if self.get_hwmon_fan_control_mode() == Some(Static) {
-            let single_point: [(i32, f32); 1] = [*points.first()?];
-            return Some(single_point.into_iter().collect());
-        }
-
-        points = truncate_effective_curve(points, config);
 
         Some(points.into_iter().collect())
     }
@@ -621,28 +614,15 @@ impl IntelGpuController {
             }
         }
 
-        let last_point: Option<(&i32, &f32)> = curve.0.iter().last();
         let points_amount: usize = self.get_hwmon_controllable_points_amount() as usize;
 
-        if let Some(last_point) = last_point
-            && curve.0.len() < points_amount
-        {
-            for (point, index) in std::iter::zip(curve.0.len() + 1..=points_amount, 1..) {
-                let pwm = (*last_point.1 * 255.0) as u8;
-                let temp = (f64::from(*last_point.0) * 1000.0) as i32 + (index * 1000); //it looks like the xe driver does not accept points with the same temperature or less than 1C apart, so we make the points be 1C from each other
-
-                for fan_index in 1..=fans {
-                    self.write_hwmon_file(
-                        &[&format!("pwm{fan_index}_auto_point{point}_temp")],
-                        &temp.to_string(),
-                    )
+        for (point, _) in std::iter::zip(curve.0.len() + 1..=points_amount, 1..) {
+            for fan_index in 1..=fans {
+                self.write_hwmon_file(&[&format!("pwm{fan_index}_auto_point{point}_temp")], "0")
                     .context("Could not set the temperature for a point in the curve")?;
-                    self.write_hwmon_file(
-                        &[&format!("pwm{fan_index}_auto_point{point}_pwm")],
-                        &pwm.to_string(),
-                    )
+
+                self.write_hwmon_file(&[&format!("pwm{fan_index}_auto_point{point}_pwm")], "0")
                     .context("Could not set the RPM for a point in the curve")?;
-                }
             }
         }
 
@@ -852,7 +832,7 @@ impl GpuController for IntelGpuController {
         })
     }
 
-    fn get_stats(&self, gpu_config: Option<&GpuConfig>) -> DeviceStats {
+    fn get_stats(&self, _gpu_config: Option<&GpuConfig>) -> DeviceStats {
         let target_gpu_clockspeed = self.read_freq(FrequencyType::Cur);
         let gpu_clockspeed = self
             .read_freq(FrequencyType::Act)
@@ -885,7 +865,7 @@ impl GpuController for IntelGpuController {
             speed_current: self
                 .read_hwmon_file(&["fan1_input", "fan2_input", "fan3_input"], false)
                 .map(|value| u32::try_from(value).unwrap_or(u32::MAX)),
-            curve: self.get_truncated_hwmon_fan_curve(gpu_config),
+            curve: self.get_hwmon_fan_curve(),
             static_speed: self.get_hwmon_fan_static_speed(),
             control_mode: self.get_hwmon_fan_control_mode(),
             control_enabled: self.get_hwmon_fan_control_mode().is_some(),
@@ -1001,35 +981,6 @@ impl GpuController for IntelGpuController {
     }
 }
 
-#[allow(clippy::float_cmp)]
-fn truncate_effective_curve(
-    mut all_points: Vec<(i32, f32)>,
-    config: Option<&GpuConfig>,
-) -> Vec<(i32, f32)> {
-    let Some(&(_, last_speed)) = all_points.last() else {
-        return all_points;
-    };
-
-    let Some(prev_from_last) = all_points
-        .iter()
-        .rposition(|(_, speed)| *speed != last_speed)
-    else {
-        return all_points;
-    };
-    let mut effective_len = prev_from_last + 2;
-
-    if let Some(config) = config
-        && let Some(fan_settings) = &config.fan_control_settings
-        && !fan_settings.curve.0.is_empty()
-        && fan_settings.curve.0.len() > effective_len
-    {
-        effective_len = fan_settings.curve.0.len();
-    }
-
-    all_points.truncate(effective_len);
-    all_points
-}
-
 #[derive(Clone, Copy)]
 enum FrequencyType {
     Cur,
@@ -1063,9 +1014,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{DRM_ENGINES, DRM_VRAM_KEYS};
-    use crate::server::gpu_controller::{
-        common::fdinfo::parse_fdinfo, intel::truncate_effective_curve,
-    };
+    use crate::server::gpu_controller::common::fdinfo::parse_fdinfo;
     use lact_schema::{
         ProcessUtilizationType,
         config::{FanControlSettings, FanCurve, GpuConfig},
@@ -1160,50 +1109,5 @@ drm-engine-capacity-ccs:        4\
         let util = parse_fdinfo(data, DRM_VRAM_KEYS, DRM_ENGINES).unwrap();
         assert_eq!(3, util.client_id);
         assert_eq!(24_567_808, util.memory_used);
-    }
-
-    #[test]
-    fn truncate_fan_curve() {
-        assert_eq!(
-            vec![(40, 0.0), (50, 0.2), (60, 0.7), (80, 1.0)],
-            truncate_effective_curve(
-                vec![
-                    (40, 0.0),
-                    (50, 0.2),
-                    (60, 0.7),
-                    (80, 1.0),
-                    (81, 1.0),
-                    (82, 1.0)
-                ],
-                None
-            )
-        );
-
-        assert_eq!(
-            vec![(40, 0.0), (50, 0.2), (60, 0.7), (80, 1.0), (81, 1.0)],
-            truncate_effective_curve(
-                vec![
-                    (40, 0.0),
-                    (50, 0.2),
-                    (60, 0.7),
-                    (80, 1.0),
-                    (81, 1.0),
-                    (82, 1.0)
-                ],
-                Some(&GpuConfig {
-                    fan_control_settings: Some(FanControlSettings {
-                        curve: FanCurve(BTreeMap::from([
-                            (40, 0.0),
-                            (50, 0.2),
-                            (60, 0.7),
-                            (80, 1.0),
-                            (81, 1.0),
-                        ])),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-            )
-        );
     }
 }
