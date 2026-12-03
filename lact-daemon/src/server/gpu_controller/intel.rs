@@ -510,11 +510,9 @@ impl IntelGpuController {
         self.match_hwmon_files(&["pwm1"]).next().is_some()
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn get_hwmon_controllable_points_amount(&self) -> u8 {
-        self.read_hwmon_files::<String>("pwm1_", "_pwm")
-            .count()
-            .try_into()
-            .expect("invalid amount of curve points")
+        self.count_hwmon_files("pwm1_", "_pwm") as u8
     }
 
     // if we need the exact fan curve in the future
