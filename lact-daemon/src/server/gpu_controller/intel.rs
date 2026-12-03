@@ -618,6 +618,7 @@ impl IntelGpuController {
         self.is_valid_fan_curve(curve)?;
 
         let fans: u8 = self.get_hwmon_fans_amount();
+        let max_points: u8 = self.get_hwmon_controllable_points_amount();
 
         for fan_index in 1..=fans {
             let pwm_enable = format!("pwm{fan_index}_enable");
@@ -625,28 +626,27 @@ impl IntelGpuController {
                 .context("Could not enable manual fan control")?;
         }
 
-        for (i, (temperature, speed)) in curve.0.iter().enumerate() {
+        let mut points: Vec<(i32, f32)> = curve.0.iter()
+            .map(|(x, y)| (*x, *y))
+            .collect();
+
+        if curve.0.len() == 1 {
+            // the xe driver expects at least 2 points
+            let first: (&i32, &f32) = curve.0.first_key_value().unwrap();
+            points.push((first.0 + 1, *first.1));
+            points.push((0, 0.0));
+        } else if curve.0.len() < max_points as usize {
+            // setting the speed and pwm to 0 disables the points after the last one
+            points.push((0, 0.0));
+        }
+
+        for (i, (temperature, speed)) in points.into_iter().enumerate() {
             let point = i + 1;
-            let pwm = (*speed * 255.0) as u8;
-            let temp = *temperature * 1000;
+            let pwm = (speed * 255.0) as u8;
+            let temp = temperature * 1000;
 
             self.set_hwmon_fan_curve_point(point as u8, pwm, temp)?;
         }
-
-        let auto_complete_start: u8;
-
-
-        // the xe driver expects at least 2 points
-        if curve.0.len() == 1 {
-            auto_complete_start = 3;
-            let first: (&i32, &f32) = curve.0.first_key_value().unwrap();
-            self.set_hwmon_fan_curve_point(2, (*first.1 * 255.0) as u8, *first.0 * 1000 + 1000)?;
-        } else {
-            auto_complete_start = (curve.0.len() + 1) as u8;
-        }
-
-        // setting the speed and pwm to 0 disables the point
-        self.set_hwmon_fan_curve_point(auto_complete_start, 0, 0)?;
 
         Ok(())
     }
