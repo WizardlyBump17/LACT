@@ -565,6 +565,7 @@ impl IntelGpuController {
             // when writing a static speed to pwm[1-3], the fan curve gets 2 points,
             // where the temperatures are 1 and 2 and the speed is whatever the user set.
             // We show only one point as the 2 points are on top of each other
+            #[allow(clippy::float_cmp)]
             if first.0 == 1 && second.0 == 2 && first.1 == second.1 {
                 return Some([*points.first().unwrap()].into());
             }
