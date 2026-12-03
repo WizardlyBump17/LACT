@@ -603,11 +603,9 @@ impl IntelGpuController {
         }
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn get_hwmon_fans_amount(&self) -> u8 {
-        self.read_hwmon_files::<String>("fan", "_input")
-            .count()
-            .try_into()
-            .expect("too many fan curve points")
+        self.count_hwmon_files("fan", "_input") as u8
     }
 
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
